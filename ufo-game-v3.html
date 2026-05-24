@@ -113,18 +113,16 @@
 
   // ═══════════════════════════════════════════════════════════════════
   // TIPOS DE NPCs
-  // Aqui você define todas as variações que aparecem no mundo.
-  // No futuro, "color" vira "sprite" e usamos imagens reais.
+  // Cada tipo referencia um spritesheet carregado no preload.
+  // spriteKey = spritesheet idle, walkKey = spritesheet walk (null = usa o mesmo)
   // ═══════════════════════════════════════════════════════════════════
   const NPC_TYPES = [
-    { id: 'human_red',    color: 0xff6666, size: 5, weight: 3 },
-    { id: 'human_blue',   color: 0x6699ff, size: 5, weight: 3 },
-    { id: 'human_yellow', color: 0xffdd44, size: 5, weight: 2 },
-    { id: 'cow',          color: 0xffffff, size: 7, weight: 2 },
-    { id: 'sheep',        color: 0xeeeedd, size: 6, weight: 2 },
-    { id: 'chicken',      color: 0xffaa00, size: 3, weight: 4 },
-    { id: 'dog',          color: 0x884422, size: 4, weight: 2 },
-    { id: 'cat',          color: 0x222222, size: 4, weight: 1 },
+    { id: 'human',         spriteKey: 'char_idle', walkKey: 'char_walk', weight: 8, points: 1 },
+    { id: 'cow_female',    spriteKey: 'cow_female',  walkKey: null, weight: 2, points: 3 },
+    { id: 'cow_male',      spriteKey: 'cow_male',    walkKey: null, weight: 2, points: 3 },
+    { id: 'chicken_red',   spriteKey: 'chicken_red', walkKey: null, weight: 3, points: 1 },
+    { id: 'chicken_green', spriteKey: 'chicken_green', walkKey: null, weight: 3, points: 1 },
+    { id: 'baby_chicken',  spriteKey: 'baby_chicken', walkKey: null, weight: 2, points: 2 },
   ];
 
   /**
@@ -170,6 +168,7 @@
     generate() {
       this.generateTerrain();
       this.generateFeatures();
+      this.generateTrees();
       this.generateNpcs();
     }
 
@@ -255,6 +254,38 @@
       const h = this.rng.range(100, 180);
       const dirt = this.scene.add.rectangle(x, y, w, h, CONFIG.COLORS.DIRT);
       this.container.add(dirt);
+      // Plantações dentro da área de fazenda
+      this.generateCrops(x, y, w, h);
+    }
+
+    /**
+     * Espalha árvores decorativas pelo chunk.
+     * Usa frame 4 do maple_tree (árvore adulta).
+     */
+    generateTrees() {
+      const numTrees = this.rng.int(1, 4);
+      for (let i = 0; i < numTrees; i++) {
+        const x = this.worldX + this.rng.range(25, CONFIG.CHUNK_SIZE - 25);
+        const y = this.worldY + this.rng.range(30, CONFIG.CHUNK_SIZE - 30);
+        const tree = this.scene.add.sprite(x, y, 'maple_tree', 4);
+        this.container.add(tree);
+      }
+    }
+
+    /**
+     * Espalha sprites de plantações dentro de uma área de fazenda.
+     */
+    generateCrops(cx, cy, w, h) {
+      // Spring Crops: 14 cols × 8 rows de 16×16
+      const cropFrames = [2, 5, 16, 19, 30, 33, 44, 47, 58, 61];
+      const numCrops = this.rng.int(4, 10);
+      for (let i = 0; i < numCrops; i++) {
+        const x = cx + this.rng.range(-w/2 + 10, w/2 - 10);
+        const y = cy + this.rng.range(-h/2 + 10, h/2 - 10);
+        const frame = this.rng.pick(cropFrames);
+        const crop = this.scene.add.sprite(x, y, 'crops', frame);
+        this.container.add(crop);
+      }
     }
 
     generateNpcs() {
@@ -346,7 +377,7 @@
   }
 
   // ═══════════════════════════════════════════════════════════════════
-  // NPC — humano, animal, etc
+  // NPC — humano, animal, etc (agora com sprites animados)
   // ═══════════════════════════════════════════════════════════════════
   class Npc {
     constructor(scene, x, y, type) {
@@ -354,28 +385,37 @@
       this.type = type;
       this.isAbducted = false;
       this.isDestroyed = false;
+      this.isFleeing = false;
+      this.direction = 'down';
 
-      // Placeholder visual (futuro: sprite de pixel art)
-      this.sprite = scene.add.circle(x, y, type.size, type.color);
+      // Sprite animado em vez de círculo placeholder
+      this.sprite = scene.add.sprite(x, y, type.spriteKey, 0);
       this.sprite.setDepth(1);
 
-      // Vaca tem manchas pretas pra diferenciar — pequeno detalhe estético
-      if (type.id === 'cow') {
-        this.spots = [
-          scene.add.circle(x - 2, y - 2, 2, 0x222222),
-          scene.add.circle(x + 2, y + 1, 1.5, 0x222222),
-        ];
-        this.spots.forEach(s => s.setDepth(1));
-      }
+      // Inicia animação idle
+      this.playAnim('idle');
     }
 
     get x() { return this.sprite.x; }
     get y() { return this.sprite.y; }
 
+    /**
+     * Toca animação baseada no estado e direção atual.
+     * Faz fallback para 'down' se a direção não existir (ex: galinha sem 'up').
+     */
+    playAnim(state) {
+      let key = `${this.type.id}_${state}_${this.direction}`;
+      if (!this.scene.anims.exists(key)) {
+        key = `${this.type.id}_${state}_down`;
+      }
+      if (this.scene.anims.exists(key)) {
+        this.sprite.play(key, true);
+      }
+    }
+
     update(ufo, delta) {
       if (this.isAbducted || this.isDestroyed) return;
 
-      // Comportamento: foge quando UFO chega perto
       const dist = Phaser.Math.Distance.Between(this.x, this.y, ufo.x, ufo.y);
 
       if (dist < CONFIG.NPC_FLEE_DISTANCE && dist > 0) {
@@ -387,12 +427,27 @@
         this.sprite.x += dx;
         this.sprite.y += dy;
 
-        if (this.spots) {
-          this.spots.forEach((s, i) => {
-            s.x += dx;
-            s.y += dy;
-          });
+        // Determina direção visual e atualiza animação
+        const absDx = Math.abs(dx);
+        const absDy = Math.abs(dy);
+        let newDir;
+        if (absDx > absDy) {
+          newDir = 'side';
+          this.sprite.setFlipX(dx < 0);
+        } else {
+          newDir = dy > 0 ? 'down' : 'up';
+          this.sprite.setFlipX(false);
         }
+
+        if (!this.isFleeing || newDir !== this.direction) {
+          this.direction = newDir;
+          this.isFleeing = true;
+          this.playAnim('walk');
+        }
+      } else if (this.isFleeing) {
+        // Parou de fugir — volta pro idle
+        this.isFleeing = false;
+        this.playAnim('idle');
       }
     }
 
@@ -401,9 +456,8 @@
       this.isAbducted = true;
 
       // Animação de sucção
-      const targets = [this.sprite, ...(this.spots || [])];
       this.scene.tweens.add({
-        targets: targets,
+        targets: this.sprite,
         x: ufo.x,
         y: ufo.y,
         scale: 0,
@@ -420,8 +474,7 @@
     destroy() {
       if (this.isDestroyed) return;
       this.isDestroyed = true;
-      this.sprite.destroy();
-      if (this.spots) this.spots.forEach(s => s.destroy());
+      if (this.sprite) this.sprite.destroy();
     }
   }
 
@@ -500,9 +553,33 @@
       super('MainScene');
     }
 
+    /**
+     * Carrega todos os spritesheets antes do jogo iniciar.
+     * IMPORTANTE: requer servidor local (Live Server ou python -m http.server).
+     */
+    preload() {
+      // Personagem humano
+      this.load.spritesheet('char_idle', 'assets/Character/Idle.png', { frameWidth: 32, frameHeight: 32 });
+      this.load.spritesheet('char_walk', 'assets/Character/Walk.png', { frameWidth: 32, frameHeight: 32 });
+
+      // Animais de fazenda
+      this.load.spritesheet('baby_chicken', 'assets/Farm Animals/Baby Chicken Yellow.png', { frameWidth: 16, frameHeight: 16 });
+      this.load.spritesheet('chicken_green', 'assets/Farm Animals/Chicken Blonde  Green.png', { frameWidth: 16, frameHeight: 16 });
+      this.load.spritesheet('chicken_red', 'assets/Farm Animals/Chicken Red.png', { frameWidth: 16, frameHeight: 16 });
+      this.load.spritesheet('cow_female', 'assets/Farm Animals/Female Cow Brown.png', { frameWidth: 32, frameHeight: 32 });
+      this.load.spritesheet('cow_male', 'assets/Farm Animals/Male Cow Brown.png', { frameWidth: 32, frameHeight: 32 });
+
+      // Objetos decorativos
+      this.load.spritesheet('maple_tree', 'assets/Objects/Maple Tree.png', { frameWidth: 32, frameHeight: 48 });
+      this.load.spritesheet('crops', 'assets/Objects/Spring Crops.png', { frameWidth: 16, frameHeight: 16 });
+    }
+
     create() {
       // Fundo escuro (espaço/noite) — visível nas bordas durante transições de chunk
       this.cameras.main.setBackgroundColor('#1a1a2e');
+
+      // Registra todas as animações de NPCs (precisa rodar antes de criar chunks)
+      this.createAnimations();
 
       // Lista global de NPCs (chunks adicionam/removem daqui)
       this.npcs = [];
@@ -524,6 +601,64 @@
       this.setupHud();
 
       this.score = 0;
+    }
+
+    /**
+     * Registra todas as animações de idle e walk para cada tipo de NPC.
+     * Convenção: '{npcId}_idle_{dir}' e '{npcId}_walk_{dir}'
+     * Direções: 'down' (row 0), 'side' (row 1), 'up' (row 2)
+     */
+    createAnimations() {
+      const dirs = ['down', 'side', 'up'];
+
+      // Helper: cria anims idle/walk para um spritesheet com N colunas por row
+      const registerAnims = (id, key, cols, rows, idleRate, walkRate) => {
+        for (let r = 0; r < Math.min(rows, dirs.length); r++) {
+          const start = r * cols;
+          const end = start + cols - 1;
+          this.anims.create({
+            key: `${id}_idle_${dirs[r]}`,
+            frames: this.anims.generateFrameNumbers(key, { start, end }),
+            frameRate: idleRate,
+            repeat: -1
+          });
+          this.anims.create({
+            key: `${id}_walk_${dirs[r]}`,
+            frames: this.anims.generateFrameNumbers(key, { start, end }),
+            frameRate: walkRate,
+            repeat: -1
+          });
+        }
+      };
+
+      // Humano: spritesheets separados pra idle e walk
+      for (let r = 0; r < 3; r++) {
+        const idleStart = r * 4;
+        this.anims.create({
+          key: `human_idle_${dirs[r]}`,
+          frames: this.anims.generateFrameNumbers('char_idle', { start: idleStart, end: idleStart + 3 }),
+          frameRate: 4,
+          repeat: -1
+        });
+        const walkStart = r * 6;
+        this.anims.create({
+          key: `human_walk_${dirs[r]}`,
+          frames: this.anims.generateFrameNumbers('char_walk', { start: walkStart, end: walkStart + 5 }),
+          frameRate: 8,
+          repeat: -1
+        });
+      }
+
+      // Vacas (4 cols, 3 rows, 32×32)
+      registerAnims('cow_female', 'cow_female', 4, 3, 2, 6);
+      registerAnims('cow_male', 'cow_male', 4, 3, 2, 6);
+
+      // Galinhas (4 cols, 2 rows, 16×16)
+      registerAnims('chicken_red', 'chicken_red', 4, 2, 3, 8);
+      registerAnims('chicken_green', 'chicken_green', 4, 2, 3, 8);
+
+      // Pintinho (4 cols, 3 rows, 16×16)
+      registerAnims('baby_chicken', 'baby_chicken', 4, 3, 3, 8);
     }
 
     setupInput() {
@@ -589,9 +724,27 @@
     }
 
     onNpcAbducted(npc) {
-      this.score++;
+      const pts = npc.type.points || 1;
+      this.score += pts;
       this.scoreText.setText('Abduzidos: ' + this.score);
       this.cameras.main.flash(80, 100, 200, 255);
+
+      // Texto flutuante de pontos
+      const floatText = this.add.text(this.ufo.x, this.ufo.y - 20, `+${pts}`, {
+        font: 'bold 14px monospace',
+        color: '#ffff00',
+        stroke: '#000000',
+        strokeThickness: 2,
+      });
+      floatText.setDepth(100);
+      this.tweens.add({
+        targets: floatText,
+        y: this.ufo.y - 50,
+        alpha: 0,
+        duration: 700,
+        ease: 'Cubic.easeOut',
+        onComplete: () => floatText.destroy(),
+      });
     }
   }
 
