@@ -1,0 +1,618 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no">
+  <title>UFO Abductor - Mundo Infinito</title>
+  <style>
+    * { margin: 0; padding: 0; box-sizing: border-box; }
+    body {
+      background: #111;
+      display: flex;
+      justify-content: center;
+      align-items: center;
+      min-height: 100vh;
+      overflow: hidden;
+      touch-action: none;
+      font-family: monospace;
+    }
+    #game { border: 2px solid #333; }
+  </style>
+</head>
+<body>
+  <div id="game"></div>
+  <script src="https://cdn.jsdelivr.net/npm/phaser@3.80.1/dist/phaser.min.js"></script>
+  <script>
+  // ═══════════════════════════════════════════════════════════════════
+  // CONSTANTES DE CONFIGURAÇÃO
+  // ═══════════════════════════════════════════════════════════════════
+  const CONFIG = {
+    // Tela
+    GAME_WIDTH: 360,
+    GAME_HEIGHT: 640,
+
+    // Chunks (sistema de mundo infinito)
+    CHUNK_SIZE: 512,           // tamanho de cada chunk em pixels
+    CHUNK_LOAD_RADIUS: 2,      // quantos chunks ao redor do UFO ficam carregados
+
+    // UFO
+    UFO_RADIUS: 25,
+    UFO_FOLLOW_SPEED: 0.06,    // suavidade do movimento (menor = mais "preguiçoso")
+    UFO_ABDUCTION_RANGE: 55,   // raio de alcance da abdução
+
+    // NPCs
+    NPCS_PER_CHUNK: 8,         // densidade de NPCs por chunk
+    NPC_FLEE_DISTANCE: 80,     // distância em que NPCs começam a fugir
+    NPC_FLEE_SPEED: 30,        // velocidade de fuga
+
+    // Câmera
+    CAMERA_LERP: 0.1,          // suavidade da câmera
+
+    // Cores do mundo
+    COLORS: {
+      GRASS_LIGHT: 0x5a8a4a,
+      GRASS_DARK: 0x3a6a2a,
+      GRASS_VARIANT: 0x6a9a5a,
+      ROAD: 0x555555,
+      ROAD_LINE: 0xffcc00,
+      WATER: 0x4488cc,
+      SAND: 0xd4b896,
+      DIRT: 0x8b6f47,
+    }
+  };
+
+  // ═══════════════════════════════════════════════════════════════════
+  // UTILITÁRIOS
+  // ═══════════════════════════════════════════════════════════════════
+
+  /**
+   * PRNG (Pseudo-Random Number Generator) determinístico baseado em seed.
+   * Usado pra que o mesmo chunk sempre gere o mesmo conteúdo.
+   * Algoritmo: Mulberry32 — rápido e suficiente pra geração procedural.
+   */
+  class SeededRandom {
+    constructor(seed) {
+      this.seed = seed >>> 0; // garante que seja unsigned 32-bit
+    }
+
+    next() {
+      this.seed = (this.seed + 0x6D2B79F5) >>> 0;
+      let t = this.seed;
+      t = Math.imul(t ^ (t >>> 15), t | 1);
+      t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+      return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+    }
+
+    range(min, max) {
+      return min + this.next() * (max - min);
+    }
+
+    int(min, max) {
+      return Math.floor(this.range(min, max + 1));
+    }
+
+    pick(arr) {
+      return arr[Math.floor(this.next() * arr.length)];
+    }
+
+    chance(probability) {
+      return this.next() < probability;
+    }
+  }
+
+  /**
+   * Gera seed única e determinística pra um par (chunkX, chunkY).
+   * Cantor pairing function adaptada — combina dois inteiros em um único valor.
+   */
+  function chunkSeed(cx, cy) {
+    // Lida com números negativos transformando em não-negativos
+    const a = cx >= 0 ? cx * 2 : -cx * 2 - 1;
+    const b = cy >= 0 ? cy * 2 : -cy * 2 - 1;
+    return ((a + b) * (a + b + 1)) / 2 + b;
+  }
+
+  // ═══════════════════════════════════════════════════════════════════
+  // TIPOS DE NPCs
+  // Aqui você define todas as variações que aparecem no mundo.
+  // No futuro, "color" vira "sprite" e usamos imagens reais.
+  // ═══════════════════════════════════════════════════════════════════
+  const NPC_TYPES = [
+    { id: 'human_red',    color: 0xff6666, size: 5, weight: 3 },
+    { id: 'human_blue',   color: 0x6699ff, size: 5, weight: 3 },
+    { id: 'human_yellow', color: 0xffdd44, size: 5, weight: 2 },
+    { id: 'cow',          color: 0xffffff, size: 7, weight: 2 },
+    { id: 'sheep',        color: 0xeeeedd, size: 6, weight: 2 },
+    { id: 'chicken',      color: 0xffaa00, size: 3, weight: 4 },
+    { id: 'dog',          color: 0x884422, size: 4, weight: 2 },
+    { id: 'cat',          color: 0x222222, size: 4, weight: 1 },
+  ];
+
+  /**
+   * Seleciona um tipo de NPC respeitando os pesos (raridade).
+   */
+  function pickNpcType(rng) {
+    const totalWeight = NPC_TYPES.reduce((sum, t) => sum + t.weight, 0);
+    let r = rng.next() * totalWeight;
+    for (const type of NPC_TYPES) {
+      r -= type.weight;
+      if (r <= 0) return type;
+    }
+    return NPC_TYPES[0];
+  }
+
+  // ═══════════════════════════════════════════════════════════════════
+  // CHUNK — um pedaço do mundo
+  // ═══════════════════════════════════════════════════════════════════
+  class Chunk {
+    constructor(scene, cx, cy) {
+      this.scene = scene;
+      this.cx = cx; // coordenada do chunk (não em pixels)
+      this.cy = cy;
+      this.key = `${cx},${cy}`;
+
+      // Posição em pixels no mundo
+      this.worldX = cx * CONFIG.CHUNK_SIZE;
+      this.worldY = cy * CONFIG.CHUNK_SIZE;
+
+      // Container reúne tudo do chunk pra fácil destruição
+      this.container = scene.add.container(0, 0);
+      this.container.setDepth(0);
+
+      // NPCs deste chunk (referências pra cleanup)
+      this.npcs = [];
+
+      // RNG determinístico — sempre gera o mesmo chunk pras mesmas coordenadas
+      this.rng = new SeededRandom(chunkSeed(cx, cy));
+
+      this.generate();
+    }
+
+    generate() {
+      this.generateTerrain();
+      this.generateFeatures();
+      this.generateNpcs();
+    }
+
+    generateTerrain() {
+      // Base do chunk: retângulo de grama com cor levemente variada
+      // (variação ajuda a "esconder" as bordas entre chunks)
+      const baseColor = this.rng.chance(0.5)
+        ? CONFIG.COLORS.GRASS_LIGHT
+        : CONFIG.COLORS.GRASS_VARIANT;
+
+      const ground = this.scene.add.rectangle(
+        this.worldX + CONFIG.CHUNK_SIZE / 2,
+        this.worldY + CONFIG.CHUNK_SIZE / 2,
+        CONFIG.CHUNK_SIZE,
+        CONFIG.CHUNK_SIZE,
+        baseColor
+      );
+      this.container.add(ground);
+
+      // Manchas de grama escura (arbustos, matos vistos de cima)
+      const numPatches = this.rng.int(20, 35);
+      for (let i = 0; i < numPatches; i++) {
+        const x = this.worldX + this.rng.range(0, CONFIG.CHUNK_SIZE);
+        const y = this.worldY + this.rng.range(0, CONFIG.CHUNK_SIZE);
+        const size = this.rng.range(6, 18);
+        const patch = this.scene.add.circle(x, y, size, CONFIG.COLORS.GRASS_DARK, 0.7);
+        this.container.add(patch);
+      }
+    }
+
+    generateFeatures() {
+      // Features = elementos especiais (estrada, lago, fazenda)
+      // Cada chunk tem chance de ter uma feature principal
+      const featureRoll = this.rng.next();
+
+      if (featureRoll < 0.25) {
+        this.generateRoad();
+      } else if (featureRoll < 0.45) {
+        this.generateLake();
+      } else if (featureRoll < 0.60) {
+        this.generateDirtPatch();
+      }
+      // Resto: só grama (~40% dos chunks ficam "vazios" pra não poluir)
+    }
+
+    generateRoad() {
+      // Estrada horizontal cruzando o chunk
+      const y = this.worldY + this.rng.range(100, CONFIG.CHUNK_SIZE - 100);
+      const road = this.scene.add.rectangle(
+        this.worldX + CONFIG.CHUNK_SIZE / 2,
+        y,
+        CONFIG.CHUNK_SIZE,
+        24,
+        CONFIG.COLORS.ROAD
+      );
+      const line = this.scene.add.rectangle(
+        this.worldX + CONFIG.CHUNK_SIZE / 2,
+        y,
+        CONFIG.CHUNK_SIZE,
+        2,
+        CONFIG.COLORS.ROAD_LINE
+      );
+      this.container.add([road, line]);
+    }
+
+    generateLake() {
+      const x = this.worldX + this.rng.range(80, CONFIG.CHUNK_SIZE - 80);
+      const y = this.worldY + this.rng.range(80, CONFIG.CHUNK_SIZE - 80);
+      const w = this.rng.range(80, 150);
+      const h = this.rng.range(60, 100);
+      const lake = this.scene.add.ellipse(x, y, w, h, CONFIG.COLORS.WATER);
+      // Borda de areia
+      const sand = this.scene.add.ellipse(x, y, w + 10, h + 10, CONFIG.COLORS.SAND);
+      this.container.add(sand);
+      this.container.add(lake);
+    }
+
+    generateDirtPatch() {
+      // Área de terra batida (tipo fazenda)
+      const x = this.worldX + this.rng.range(60, CONFIG.CHUNK_SIZE - 60);
+      const y = this.worldY + this.rng.range(60, CONFIG.CHUNK_SIZE - 60);
+      const w = this.rng.range(100, 180);
+      const h = this.rng.range(100, 180);
+      const dirt = this.scene.add.rectangle(x, y, w, h, CONFIG.COLORS.DIRT);
+      this.container.add(dirt);
+    }
+
+    generateNpcs() {
+      const count = this.rng.int(
+        Math.floor(CONFIG.NPCS_PER_CHUNK * 0.6),
+        Math.floor(CONFIG.NPCS_PER_CHUNK * 1.4)
+      );
+
+      for (let i = 0; i < count; i++) {
+        // Margem de 15px pra evitar NPCs nas bordas exatas (estética)
+        const x = this.worldX + this.rng.range(15, CONFIG.CHUNK_SIZE - 15);
+        const y = this.worldY + this.rng.range(15, CONFIG.CHUNK_SIZE - 15);
+
+        const type = pickNpcType(this.rng);
+        const npc = new Npc(this.scene, x, y, type);
+        this.npcs.push(npc);
+        this.scene.npcs.push(npc); // registra também na cena pra updates globais
+      }
+    }
+
+    destroy() {
+      // Limpa tudo do chunk
+      this.container.destroy();
+      this.npcs.forEach(npc => {
+        // Remove da lista global da cena
+        const idx = this.scene.npcs.indexOf(npc);
+        if (idx > -1) this.scene.npcs.splice(idx, 1);
+        npc.destroy();
+      });
+      this.npcs = [];
+    }
+  }
+
+  // ═══════════════════════════════════════════════════════════════════
+  // CHUNK MANAGER — controla quais chunks existem
+  // ═══════════════════════════════════════════════════════════════════
+  class ChunkManager {
+    constructor(scene) {
+      this.scene = scene;
+      this.chunks = new Map(); // key "cx,cy" -> Chunk
+      this.lastUfoChunkX = null;
+      this.lastUfoChunkY = null;
+    }
+
+    /**
+     * Chamado todo frame com a posição do UFO.
+     * Calcula em qual chunk o UFO está e carrega/descarrega vizinhos.
+     */
+    update(ufoX, ufoY) {
+      const ufoCx = Math.floor(ufoX / CONFIG.CHUNK_SIZE);
+      const ufoCy = Math.floor(ufoY / CONFIG.CHUNK_SIZE);
+
+      // Otimização: só recalcula se o UFO mudou de chunk
+      if (ufoCx === this.lastUfoChunkX && ufoCy === this.lastUfoChunkY) {
+        return;
+      }
+      this.lastUfoChunkX = ufoCx;
+      this.lastUfoChunkY = ufoCy;
+
+      // Identifica chunks que devem existir
+      const shouldExist = new Set();
+      const radius = CONFIG.CHUNK_LOAD_RADIUS;
+      for (let dx = -radius; dx <= radius; dx++) {
+        for (let dy = -radius; dy <= radius; dy++) {
+          shouldExist.add(`${ufoCx + dx},${ufoCy + dy}`);
+        }
+      }
+
+      // Cria chunks que faltam
+      shouldExist.forEach(key => {
+        if (!this.chunks.has(key)) {
+          const [cx, cy] = key.split(',').map(Number);
+          this.chunks.set(key, new Chunk(this.scene, cx, cy));
+        }
+      });
+
+      // Destrói chunks que saíram do raio
+      this.chunks.forEach((chunk, key) => {
+        if (!shouldExist.has(key)) {
+          chunk.destroy();
+          this.chunks.delete(key);
+        }
+      });
+    }
+
+    getChunkCount() {
+      return this.chunks.size;
+    }
+  }
+
+  // ═══════════════════════════════════════════════════════════════════
+  // NPC — humano, animal, etc
+  // ═══════════════════════════════════════════════════════════════════
+  class Npc {
+    constructor(scene, x, y, type) {
+      this.scene = scene;
+      this.type = type;
+      this.isAbducted = false;
+      this.isDestroyed = false;
+
+      // Placeholder visual (futuro: sprite de pixel art)
+      this.sprite = scene.add.circle(x, y, type.size, type.color);
+      this.sprite.setDepth(1);
+
+      // Vaca tem manchas pretas pra diferenciar — pequeno detalhe estético
+      if (type.id === 'cow') {
+        this.spots = [
+          scene.add.circle(x - 2, y - 2, 2, 0x222222),
+          scene.add.circle(x + 2, y + 1, 1.5, 0x222222),
+        ];
+        this.spots.forEach(s => s.setDepth(1));
+      }
+    }
+
+    get x() { return this.sprite.x; }
+    get y() { return this.sprite.y; }
+
+    update(ufo, delta) {
+      if (this.isAbducted || this.isDestroyed) return;
+
+      // Comportamento: foge quando UFO chega perto
+      const dist = Phaser.Math.Distance.Between(this.x, this.y, ufo.x, ufo.y);
+
+      if (dist < CONFIG.NPC_FLEE_DISTANCE && dist > 0) {
+        // Vetor de fuga (do UFO pra longe)
+        const angle = Phaser.Math.Angle.Between(ufo.x, ufo.y, this.x, this.y);
+        const speed = CONFIG.NPC_FLEE_SPEED * (delta / 1000);
+        const dx = Math.cos(angle) * speed;
+        const dy = Math.sin(angle) * speed;
+        this.sprite.x += dx;
+        this.sprite.y += dy;
+
+        if (this.spots) {
+          this.spots.forEach((s, i) => {
+            s.x += dx;
+            s.y += dy;
+          });
+        }
+      }
+    }
+
+    abduct(ufo, onComplete) {
+      if (this.isAbducted) return;
+      this.isAbducted = true;
+
+      // Animação de sucção
+      const targets = [this.sprite, ...(this.spots || [])];
+      this.scene.tweens.add({
+        targets: targets,
+        x: ufo.x,
+        y: ufo.y,
+        scale: 0,
+        alpha: 0,
+        duration: 400,
+        ease: 'Cubic.easeIn',
+        onComplete: () => {
+          this.destroy();
+          if (onComplete) onComplete(this);
+        }
+      });
+    }
+
+    destroy() {
+      if (this.isDestroyed) return;
+      this.isDestroyed = true;
+      this.sprite.destroy();
+      if (this.spots) this.spots.forEach(s => s.destroy());
+    }
+  }
+
+  // ═══════════════════════════════════════════════════════════════════
+  // UFO
+  // ═══════════════════════════════════════════════════════════════════
+  class Ufo {
+    constructor(scene, x, y) {
+      this.scene = scene;
+      this.targetX = x;
+      this.targetY = y;
+
+      // Container agrupa todas as partes visuais
+      this.container = scene.add.container(x, y);
+      this.container.setDepth(10);
+
+      const body = scene.add.circle(0, 0, CONFIG.UFO_RADIUS, 0x888888);
+      const ring = scene.add.circle(0, 0, CONFIG.UFO_RADIUS, 0x000000, 0);
+      ring.setStrokeStyle(2, 0x444444);
+      const dome = scene.add.circle(0, 0, 12, 0x66ccff, 0.9);
+      const domeHighlight = scene.add.circle(-4, -4, 4, 0xffffff, 0.6);
+
+      // Luzes ao redor (6 luzes equidistantes)
+      this.lights = [];
+      for (let i = 0; i < 6; i++) {
+        const angle = (i / 6) * Math.PI * 2;
+        const lx = Math.cos(angle) * (CONFIG.UFO_RADIUS - 5);
+        const ly = Math.sin(angle) * (CONFIG.UFO_RADIUS - 5);
+        const light = scene.add.circle(lx, ly, 2.5, 0xffff00);
+        this.lights.push(light);
+      }
+
+      this.container.add([body, ring, dome, domeHighlight, ...this.lights]);
+
+      // Círculo de alcance da abdução
+      this.abductionRange = scene.add.circle(x, y, CONFIG.UFO_ABDUCTION_RANGE, 0x66ccff, 0.12);
+      this.abductionRange.setStrokeStyle(1, 0x66ccff, 0.4);
+      this.abductionRange.setDepth(9);
+    }
+
+    get x() { return this.container.x; }
+    get y() { return this.container.y; }
+
+    setTarget(x, y) {
+      this.targetX = x;
+      this.targetY = y;
+    }
+
+    update(delta) {
+      // Movimento suave (lerp)
+      this.container.x = Phaser.Math.Linear(this.container.x, this.targetX, CONFIG.UFO_FOLLOW_SPEED);
+      this.container.y = Phaser.Math.Linear(this.container.y, this.targetY, CONFIG.UFO_FOLLOW_SPEED);
+
+      // Sincroniza posição do círculo de alcance
+      this.abductionRange.x = this.container.x;
+      this.abductionRange.y = this.container.y;
+
+      // Animação das luzes piscando em sequência
+      const time = this.scene.time.now;
+      this.lights.forEach((light, i) => {
+        light.alpha = 0.4 + Math.sin(time * 0.005 + i * 0.7) * 0.5;
+      });
+    }
+
+    isInAbductionRange(npc) {
+      const dist = Phaser.Math.Distance.Between(this.x, this.y, npc.x, npc.y);
+      return dist < CONFIG.UFO_ABDUCTION_RANGE;
+    }
+  }
+
+  // ═══════════════════════════════════════════════════════════════════
+  // CENA PRINCIPAL
+  // ═══════════════════════════════════════════════════════════════════
+  class MainScene extends Phaser.Scene {
+    constructor() {
+      super('MainScene');
+    }
+
+    create() {
+      // Fundo escuro (espaço/noite) — visível nas bordas durante transições de chunk
+      this.cameras.main.setBackgroundColor('#1a1a2e');
+
+      // Lista global de NPCs (chunks adicionam/removem daqui)
+      this.npcs = [];
+
+      // Cria UFO no centro do "mundo" (origem)
+      this.ufo = new Ufo(this, 0, 0);
+
+      // Sistema de chunks
+      this.chunkManager = new ChunkManager(this);
+      this.chunkManager.update(0, 0); // carrega chunks iniciais
+
+      // Câmera segue o UFO
+      this.cameras.main.startFollow(this.ufo.container, true, CONFIG.CAMERA_LERP, CONFIG.CAMERA_LERP);
+
+      // Input touch
+      this.setupInput();
+
+      // HUD (fixo na tela)
+      this.setupHud();
+
+      this.score = 0;
+    }
+
+    setupInput() {
+      this.input.on('pointerdown', (pointer) => {
+        const worldPoint = this.cameras.main.getWorldPoint(pointer.x, pointer.y);
+        this.ufo.setTarget(worldPoint.x, worldPoint.y);
+      });
+
+      this.input.on('pointermove', (pointer) => {
+        if (pointer.isDown) {
+          const worldPoint = this.cameras.main.getWorldPoint(pointer.x, pointer.y);
+          this.ufo.setTarget(worldPoint.x, worldPoint.y);
+        }
+      });
+    }
+
+    setupHud() {
+      const hudStyle = {
+        font: 'bold 14px monospace',
+        color: '#ffffff',
+        backgroundColor: '#000000aa',
+        padding: { x: 8, y: 4 }
+      };
+
+      this.scoreText = this.add.text(10, 10, 'Abduzidos: 0', hudStyle);
+      this.scoreText.setScrollFactor(0).setDepth(100);
+
+      this.debugText = this.add.text(10, CONFIG.GAME_HEIGHT - 50, '', {
+        font: '10px monospace',
+        color: '#aaffaa',
+        backgroundColor: '#000000aa',
+        padding: { x: 6, y: 3 }
+      });
+      this.debugText.setScrollFactor(0).setDepth(100);
+    }
+
+    update(time, delta) {
+      // Atualiza UFO
+      this.ufo.update(delta);
+
+      // Atualiza chunks baseado na posição do UFO
+      this.chunkManager.update(this.ufo.x, this.ufo.y);
+
+      // Atualiza NPCs (fuga) e verifica abdução
+      // Iteração reversa permite remover sem bugar o índice
+      for (let i = this.npcs.length - 1; i >= 0; i--) {
+        const npc = this.npcs[i];
+        if (npc.isDestroyed || npc.isAbducted) continue;
+
+        npc.update(this.ufo, delta);
+
+        if (this.ufo.isInAbductionRange(npc)) {
+          npc.abduct(this.ufo, () => this.onNpcAbducted(npc));
+        }
+      }
+
+      // Debug
+      this.debugText.setText(
+        `Chunks: ${this.chunkManager.getChunkCount()} | ` +
+        `NPCs: ${this.npcs.length} | ` +
+        `Pos: ${Math.round(this.ufo.x)}, ${Math.round(this.ufo.y)}`
+      );
+    }
+
+    onNpcAbducted(npc) {
+      this.score++;
+      this.scoreText.setText('Abduzidos: ' + this.score);
+      this.cameras.main.flash(80, 100, 200, 255);
+    }
+  }
+
+  // ═══════════════════════════════════════════════════════════════════
+  // INICIALIZAÇÃO
+  // ═══════════════════════════════════════════════════════════════════
+  const phaserConfig = {
+    type: Phaser.AUTO,
+    width: CONFIG.GAME_WIDTH,
+    height: CONFIG.GAME_HEIGHT,
+    parent: 'game',
+    backgroundColor: '#1a1a2e',
+    scene: [MainScene],
+    scale: {
+      mode: Phaser.Scale.FIT,
+      autoCenter: Phaser.Scale.CENTER_BOTH
+    },
+    pixelArt: true
+  };
+
+  new Phaser.Game(phaserConfig);
+  </script>
+</body>
+</html>
