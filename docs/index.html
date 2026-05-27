@@ -1,0 +1,1029 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no, viewport-fit=cover">
+  <title>UFO Abductor - Mundo Infinito</title>
+  <link rel="manifest" href="manifest.webmanifest">
+  <meta name="theme-color" content="#1a1a2e">
+  <meta name="mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <link rel="apple-touch-icon" href="icon-192.png">
+  <style>
+    * { margin: 0; padding: 0; box-sizing: border-box; }
+    body {
+      background: #111;
+      display: flex;
+      justify-content: center;
+      align-items: center;
+      min-height: 100vh;
+      overflow: hidden;
+      touch-action: none;
+      font-family: monospace;
+    }
+    #game { border: 2px solid #333; }
+  </style>
+</head>
+<body>
+  <div id="game"></div>
+  <script src="https://cdn.jsdelivr.net/npm/phaser@3.80.1/dist/phaser.min.js"></script>
+  <script>
+  // ═══════════════════════════════════════════════════════════════════
+  // CONSTANTES DE CONFIGURAÇÃO
+  // ═══════════════════════════════════════════════════════════════════
+  const CONFIG = {
+    // Tela
+    GAME_WIDTH: 360,
+    GAME_HEIGHT: 640,
+
+    // Chunks (sistema de mundo infinito)
+    CHUNK_SIZE: 512,           // tamanho de cada chunk em pixels
+    CHUNK_LOAD_RADIUS: 2,      // quantos chunks ao redor do UFO ficam carregados
+
+    // UFO
+    UFO_RADIUS: 25,
+    UFO_FOLLOW_SPEED: 0.06,    // suavidade do movimento (menor = mais "preguiçoso")
+    UFO_ABDUCTION_RANGE: 55,   // raio de alcance da abdução
+
+    // NPCs
+    NPCS_PER_CHUNK: 8,         // densidade de NPCs por chunk
+    NPC_FLEE_DISTANCE: 80,     // distância em que NPCs começam a fugir
+    NPC_FLEE_SPEED: 30,        // velocidade de fuga
+
+    // Câmera
+    CAMERA_LERP: 0.1,          // suavidade da câmera
+
+    // Cores do mundo
+    COLORS: {
+      GRASS_LIGHT: 0x5a8a4a,
+      GRASS_DARK: 0x3a6a2a,
+      GRASS_VARIANT: 0x6a9a5a,
+      ROAD: 0x555555,
+      ROAD_LINE: 0xffcc00,
+      WATER: 0x4488cc,
+      SAND: 0xd4b896,
+      DIRT: 0x8b6f47,
+    },
+
+    // Índices de tiles no spritesheet 'ss' (sunnyside_tileset.png, 80 cols de 16×16).
+    // idx = row*80 + col. Identificados por análise de cor/uniformidade.
+    TILES: {
+      GRASS: 323,   // grama verde "cheia" (col3,row4)
+      DIRT: 735,    // terra "cheia" (col15,row9)
+      // Variações de grama com tufos/detalhe, pra textura de chão
+      GRASS_DETAIL: [242, 243, 244, 245, 246, 247],
+    }
+  };
+
+  // ═══════════════════════════════════════════════════════════════════
+  // UTILITÁRIOS
+  // ═══════════════════════════════════════════════════════════════════
+
+  /**
+   * PRNG (Pseudo-Random Number Generator) determinístico baseado em seed.
+   * Usado pra que o mesmo chunk sempre gere o mesmo conteúdo.
+   * Algoritmo: Mulberry32 — rápido e suficiente pra geração procedural.
+   */
+  class SeededRandom {
+    constructor(seed) {
+      this.seed = seed >>> 0; // garante que seja unsigned 32-bit
+    }
+
+    next() {
+      this.seed = (this.seed + 0x6D2B79F5) >>> 0;
+      let t = this.seed;
+      t = Math.imul(t ^ (t >>> 15), t | 1);
+      t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+      return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+    }
+
+    range(min, max) {
+      return min + this.next() * (max - min);
+    }
+
+    int(min, max) {
+      return Math.floor(this.range(min, max + 1));
+    }
+
+    pick(arr) {
+      return arr[Math.floor(this.next() * arr.length)];
+    }
+
+    chance(probability) {
+      return this.next() < probability;
+    }
+  }
+
+  /**
+   * Gera seed única e determinística pra um par (chunkX, chunkY).
+   * Cantor pairing function adaptada — combina dois inteiros em um único valor.
+   */
+  function chunkSeed(cx, cy) {
+    // Lida com números negativos transformando em não-negativos
+    const a = cx >= 0 ? cx * 2 : -cx * 2 - 1;
+    const b = cy >= 0 ? cy * 2 : -cy * 2 - 1;
+    return ((a + b) * (a + b + 1)) / 2 + b;
+  }
+
+  // ═══════════════════════════════════════════════════════════════════
+  // TIPOS DE NPCs
+  // Cada tipo referencia um spritesheet carregado no preload.
+  // spriteKey = spritesheet idle, walkKey = spritesheet walk (null = usa o mesmo)
+  // scale = fator de escala (animais de 16px ficam pequenos demais no tamanho nativo)
+  // ═══════════════════════════════════════════════════════════════════
+  const NPC_TYPES = [
+    { id: 'human',         spriteKey: 'char_idle', walkKey: 'char_walk', scale: 1.0, weight: 6, points: 1 },
+    { id: 'woman_blue',    spriteKey: 'woman_blue', walkKey: null, scale: 1.0, weight: 4, points: 1 },
+    { id: 'man_blonde',    spriteKey: 'man_blonde', walkKey: null, scale: 1.0, weight: 4, points: 1 },
+    { id: 'cow_female',    spriteKey: 'cow_female',  walkKey: null, scale: 1.0, weight: 2, points: 3 },
+    { id: 'cow_male',      spriteKey: 'cow_male',    walkKey: null, scale: 1.0, weight: 2, points: 3 },
+    { id: 'chicken_red',   spriteKey: 'chicken_red', walkKey: null, scale: 1.0, weight: 3, points: 1 },
+    { id: 'chicken_green', spriteKey: 'chicken_green', walkKey: null, scale: 1.0, weight: 3, points: 1 },
+    { id: 'baby_chicken',  spriteKey: 'baby_chicken', walkKey: null, scale: 0.8, weight: 2, points: 2 },
+    // Dino: raro, vale muito e foge de longe e muito rápido — quase impossível abduzir.
+    { id: 'dino',          spriteKey: 'dino', walkKey: null, scale: 1.0, weight: 1, points: 10,
+      fleeDistance: 170, fleeSpeed: 115 },
+  ];
+
+  /**
+   * Seleciona um tipo de NPC respeitando os pesos (raridade).
+   */
+  function pickNpcType(rng) {
+    const totalWeight = NPC_TYPES.reduce((sum, t) => sum + t.weight, 0);
+    let r = rng.next() * totalWeight;
+    for (const type of NPC_TYPES) {
+      r -= type.weight;
+      if (r <= 0) return type;
+    }
+    return NPC_TYPES[0];
+  }
+
+  // Frames recortados do tileset 'woods' (registrados em registerWoodsFrames).
+  // Árvores: ancoradas pela base; decoração: tufos de grama, flores e pedras.
+  const TREE_FRAMES = ['tree_a', 'tree_b', 'tree_round', 'pine1', 'pine2'];
+  const DECOR_FRAMES = ['flower_y', 'flower_p', 'grass_a', 'grass_b', 'pebble', 'sprout'];
+
+  // Objetos do tileset Sunnyside ('ss', registrados em registerSunnysideFrames).
+  const SS_BUSHES = ['ss_bush', 'ss_bush_berry', 'ss_bush_flower', 'ss_bush_small'];
+
+  // ═══════════════════════════════════════════════════════════════════
+  // CHUNK — um pedaço do mundo
+  // ═══════════════════════════════════════════════════════════════════
+  class Chunk {
+    constructor(scene, cx, cy) {
+      this.scene = scene;
+      this.cx = cx; // coordenada do chunk (não em pixels)
+      this.cy = cy;
+      this.key = `${cx},${cy}`;
+
+      // Posição em pixels no mundo
+      this.worldX = cx * CONFIG.CHUNK_SIZE;
+      this.worldY = cy * CONFIG.CHUNK_SIZE;
+
+      // Container reúne tudo do chunk pra fácil destruição
+      this.container = scene.add.container(0, 0);
+      this.container.setDepth(0);
+
+      // NPCs deste chunk (referências pra cleanup)
+      this.npcs = [];
+
+      // Obstáculos sólidos criados por este chunk (pra remover no destroy)
+      this.obstacles = [];
+
+      // RNG determinístico — sempre gera o mesmo chunk pras mesmas coordenadas
+      this.rng = new SeededRandom(chunkSeed(cx, cy));
+
+      this.generate();
+    }
+
+    /**
+     * Registra um hitbox circular de colisão (x, y, raio), tanto no chunk
+     * quanto na lista global da cena que os NPCs consultam.
+     */
+    addObstacle(x, y, r) {
+      const o = { x, y, r };
+      this.obstacles.push(o);
+      this.scene.obstacles.push(o);
+    }
+
+    generate() {
+      this.generateTerrain();
+      this.generateGroundDecor();
+      this.generateFeatures();
+      this.generateTrees();
+      this.generateNpcs();
+    }
+
+    generateTerrain() {
+      // Base do chunk: grama Sunnyside tilada (tile de grama repetido).
+      // tileSprite = 1 só draw call, repete o frame 16×16 por todo o chunk.
+      const ground = this.scene.add.tileSprite(
+        this.worldX + CONFIG.CHUNK_SIZE / 2,
+        this.worldY + CONFIG.CHUNK_SIZE / 2,
+        CONFIG.CHUNK_SIZE,
+        CONFIG.CHUNK_SIZE,
+        'ss',
+        CONFIG.TILES.GRASS
+      );
+      this.container.add(ground);
+
+      // Tufos de grama (tiles de detalhe do Sunnyside) pra texturizar o gramado,
+      // alinhados ao grid de 16px pra casar com a base.
+      const numPatches = this.rng.int(24, 40);
+      for (let i = 0; i < numPatches; i++) {
+        const tx = this.rng.int(0, CONFIG.CHUNK_SIZE / 16 - 1);
+        const ty = this.rng.int(0, CONFIG.CHUNK_SIZE / 16 - 1);
+        const frame = this.rng.pick(CONFIG.TILES.GRASS_DETAIL);
+        const patch = this.scene.add.image(
+          this.worldX + tx * 16 + 8,
+          this.worldY + ty * 16 + 8,
+          'ss', frame
+        );
+        this.container.add(patch);
+      }
+    }
+
+    generateFeatures() {
+      // Features = elementos especiais (estrada, lago, fazenda)
+      // Cada chunk tem chance de ter uma feature principal
+      const featureRoll = this.rng.next();
+
+      if (featureRoll < 0.08) {
+        this.generateHouse();      // casa: feature rara (~8%)
+      } else if (featureRoll < 0.30) {
+        this.generateRoad();
+      } else if (featureRoll < 0.48) {
+        this.generateLake();
+      } else if (featureRoll < 0.62) {
+        this.generateDirtPatch();
+      }
+      // Resto: só grama (~38% dos chunks ficam "vazios" pra não poluir)
+    }
+
+    /**
+     * Casa rara com uma cerca decorativa ao lado.
+     * Ancorada pela base (origin Y=1) pra "assentar" no ponto.
+     */
+    generateHouse() {
+      const frame = this.rng.chance(0.5) ? 'house_a' : 'house_b';
+      const x = this.worldX + this.rng.range(90, CONFIG.CHUNK_SIZE - 90);
+      const y = this.worldY + this.rng.range(110, CONFIG.CHUNK_SIZE - 30);
+      const house = this.scene.add.sprite(x, y, 'house_sheet', frame);
+      house.setOrigin(0.5, 1);
+      this.container.add(house);
+      // Colisão no rodapé da casa (footprint ~ metade da largura)
+      this.addObstacle(x, y - 14, 30);
+
+      // Cerca horizontal logo abaixo da casa
+      this.generateFence(x, y + 8, this.rng.range(80, 130));
+    }
+
+    /**
+     * Linha de cerca horizontal centrada em (centerX, lineY).
+     * Frames do sheet 'fence': 6 = poste esquerdo, 7 = trilho do meio, 8 = poste direito.
+     */
+    generateFence(centerX, lineY, width) {
+      const tileW = 16;
+      const n = Math.max(2, Math.floor(width / tileW));
+      const startX = centerX - (n * tileW) / 2 + tileW / 2;
+      for (let i = 0; i < n; i++) {
+        const frame = i === 0 ? 6 : (i === n - 1 ? 8 : 7);
+        const px = startX + i * tileW;
+        const piece = this.scene.add.sprite(px, lineY, 'fence', frame);
+        this.container.add(piece);
+        this.addObstacle(px, lineY, 8);
+      }
+    }
+
+    generateRoad() {
+      // Caminho de terra horizontal cruzando o chunk (tile de terra tilado).
+      const y = this.worldY + this.rng.range(100, CONFIG.CHUNK_SIZE - 100);
+      const road = this.scene.add.tileSprite(
+        this.worldX + CONFIG.CHUNK_SIZE / 2,
+        y,
+        CONFIG.CHUNK_SIZE,
+        32,
+        'ss',
+        CONFIG.TILES.DIRT
+      );
+      this.container.add(road);
+
+      // Pedras espalhadas pelo caminho (Road copiar.png = 5×4 pedras de 16×16)
+      const numStones = this.rng.int(4, 8);
+      for (let i = 0; i < numStones; i++) {
+        const sx = this.worldX + this.rng.range(10, CONFIG.CHUNK_SIZE - 10);
+        const sy = y + this.rng.range(-12, 12);
+        const stone = this.scene.add.sprite(sx, sy, 'road', this.rng.int(0, 19));
+        this.container.add(stone);
+      }
+    }
+
+    generateLake() {
+      const x = this.worldX + this.rng.range(80, CONFIG.CHUNK_SIZE - 80);
+      const y = this.worldY + this.rng.range(80, CONFIG.CHUNK_SIZE - 80);
+      const w = this.rng.range(80, 150);
+      const h = this.rng.range(60, 100);
+      const lake = this.scene.add.ellipse(x, y, w, h, CONFIG.COLORS.WATER);
+      // Borda de areia
+      const sand = this.scene.add.ellipse(x, y, w + 10, h + 10, CONFIG.COLORS.SAND);
+      this.container.add(sand);
+      this.container.add(lake);
+    }
+
+    generateDirtPatch() {
+      // Área de terra batida (tipo fazenda)
+      const x = this.worldX + this.rng.range(60, CONFIG.CHUNK_SIZE - 60);
+      const y = this.worldY + this.rng.range(60, CONFIG.CHUNK_SIZE - 60);
+      const w = this.rng.range(100, 180);
+      const h = this.rng.range(100, 180);
+      const dirt = this.scene.add.tileSprite(x, y, w, h, 'ss', CONFIG.TILES.DIRT);
+      this.container.add(dirt);
+      // Plantações dentro da área de fazenda
+      this.generateCrops(x, y, w, h);
+      // Cerca na borda inferior da fazenda
+      if (this.rng.chance(0.7)) {
+        this.generateFence(x, y + h / 2, w);
+      }
+    }
+
+    /**
+     * Espalha árvores decorativas pelo chunk, sorteando entre as variantes
+     * do tileset de floresta (árvores frondosas + pinheiros).
+     */
+    generateTrees() {
+      const numTrees = this.rng.int(2, 5);
+      for (let i = 0; i < numTrees; i++) {
+        const x = this.worldX + this.rng.range(40, CONFIG.CHUNK_SIZE - 40);
+        const y = this.worldY + this.rng.range(50, CONFIG.CHUNK_SIZE - 20);
+        const frame = this.rng.pick(TREE_FRAMES);
+        const tree = this.scene.add.sprite(x, y, 'woods', frame);
+        tree.setOrigin(0.5, 1); // ancora pela base do tronco
+        this.container.add(tree);
+        // Colisão só no tronco (base), não na copa — pinheiros têm tronco menor
+        const trunkR = frame.startsWith('pine') ? 7 : 12;
+        this.addObstacle(x, y, trunkR);
+      }
+    }
+
+    /**
+     * Espalha tufos de grama, flores e pedrinhas pelo gramado — dá a textura
+     * que o tile de grama chapado não tem.
+     */
+    generateGroundDecor() {
+      const rx = () => this.worldX + this.rng.range(12, CONFIG.CHUNK_SIZE - 12);
+      const ry = () => this.worldY + this.rng.range(12, CONFIG.CHUNK_SIZE - 12);
+
+      // Pequenos detalhes de chão (flores, grama, pedrinhas, cerejas)
+      const num = this.rng.int(12, 22);
+      for (let i = 0; i < num; i++) {
+        if (this.rng.chance(0.25)) {
+          this.container.add(this.scene.add.sprite(rx(), ry(), 'ss', 'ss_cherries'));
+        } else {
+          this.container.add(this.scene.add.sprite(rx(), ry(), 'woods', this.rng.pick(DECOR_FRAMES)));
+        }
+      }
+
+      // Arbustos Sunnyside (maiores), ancorados pela base
+      const numBushes = this.rng.int(2, 5);
+      for (let i = 0; i < numBushes; i++) {
+        const bush = this.scene.add.sprite(rx(), ry(), 'ss', this.rng.pick(SS_BUSHES));
+        bush.setOrigin(0.5, 1);
+        this.container.add(bush);
+      }
+
+      // Formação de pedras ocasional (sólida — entra na colisão)
+      if (this.rng.chance(0.35)) {
+        const x = rx(), y = ry();
+        const rocks = this.scene.add.sprite(x, y, 'ss', 'ss_rocks');
+        rocks.setOrigin(0.5, 1);
+        this.container.add(rocks);
+        this.addObstacle(x, y - 12, 22);
+      }
+    }
+
+    /**
+     * Espalha sprites de plantações dentro de uma área de fazenda.
+     */
+    generateCrops(cx, cy, w, h) {
+      // Spring Crops: 14 cols × 8 rows de 16×16
+      const cropFrames = [2, 5, 16, 19, 30, 33, 44, 47, 58, 61];
+      const numCrops = this.rng.int(4, 10);
+      for (let i = 0; i < numCrops; i++) {
+        const x = cx + this.rng.range(-w/2 + 10, w/2 - 10);
+        const y = cy + this.rng.range(-h/2 + 10, h/2 - 10);
+        const frame = this.rng.pick(cropFrames);
+        const crop = this.scene.add.sprite(x, y, 'crops', frame);
+        this.container.add(crop);
+      }
+    }
+
+    generateNpcs() {
+      const count = this.rng.int(
+        Math.floor(CONFIG.NPCS_PER_CHUNK * 0.6),
+        Math.floor(CONFIG.NPCS_PER_CHUNK * 1.4)
+      );
+
+      for (let i = 0; i < count; i++) {
+        // Margem de 15px pra evitar NPCs nas bordas exatas (estética)
+        const x = this.worldX + this.rng.range(15, CONFIG.CHUNK_SIZE - 15);
+        const y = this.worldY + this.rng.range(15, CONFIG.CHUNK_SIZE - 15);
+
+        const type = pickNpcType(this.rng);
+        const npc = new Npc(this.scene, x, y, type);
+        this.npcs.push(npc);
+        this.scene.npcs.push(npc); // registra também na cena pra updates globais
+      }
+    }
+
+    destroy() {
+      // Limpa tudo do chunk
+      this.container.destroy();
+      this.npcs.forEach(npc => {
+        // Remove da lista global da cena
+        const idx = this.scene.npcs.indexOf(npc);
+        if (idx > -1) this.scene.npcs.splice(idx, 1);
+        npc.destroy();
+      });
+      this.npcs = [];
+
+      // Remove os obstáculos deste chunk da lista global da cena
+      this.obstacles.forEach(o => {
+        const idx = this.scene.obstacles.indexOf(o);
+        if (idx > -1) this.scene.obstacles.splice(idx, 1);
+      });
+      this.obstacles = [];
+    }
+  }
+
+  // ═══════════════════════════════════════════════════════════════════
+  // CHUNK MANAGER — controla quais chunks existem
+  // ═══════════════════════════════════════════════════════════════════
+  class ChunkManager {
+    constructor(scene) {
+      this.scene = scene;
+      this.chunks = new Map(); // key "cx,cy" -> Chunk
+      this.lastUfoChunkX = null;
+      this.lastUfoChunkY = null;
+    }
+
+    /**
+     * Chamado todo frame com a posição do UFO.
+     * Calcula em qual chunk o UFO está e carrega/descarrega vizinhos.
+     */
+    update(ufoX, ufoY) {
+      const ufoCx = Math.floor(ufoX / CONFIG.CHUNK_SIZE);
+      const ufoCy = Math.floor(ufoY / CONFIG.CHUNK_SIZE);
+
+      // Otimização: só recalcula se o UFO mudou de chunk
+      if (ufoCx === this.lastUfoChunkX && ufoCy === this.lastUfoChunkY) {
+        return;
+      }
+      this.lastUfoChunkX = ufoCx;
+      this.lastUfoChunkY = ufoCy;
+
+      // Identifica chunks que devem existir
+      const shouldExist = new Set();
+      const radius = CONFIG.CHUNK_LOAD_RADIUS;
+      for (let dx = -radius; dx <= radius; dx++) {
+        for (let dy = -radius; dy <= radius; dy++) {
+          shouldExist.add(`${ufoCx + dx},${ufoCy + dy}`);
+        }
+      }
+
+      // Cria chunks que faltam
+      shouldExist.forEach(key => {
+        if (!this.chunks.has(key)) {
+          const [cx, cy] = key.split(',').map(Number);
+          this.chunks.set(key, new Chunk(this.scene, cx, cy));
+        }
+      });
+
+      // Destrói chunks que saíram do raio
+      this.chunks.forEach((chunk, key) => {
+        if (!shouldExist.has(key)) {
+          chunk.destroy();
+          this.chunks.delete(key);
+        }
+      });
+    }
+
+    getChunkCount() {
+      return this.chunks.size;
+    }
+  }
+
+  // ═══════════════════════════════════════════════════════════════════
+  // NPC — humano, animal, etc (agora com sprites animados)
+  // ═══════════════════════════════════════════════════════════════════
+  class Npc {
+    constructor(scene, x, y, type) {
+      this.scene = scene;
+      this.type = type;
+      this.isAbducted = false;
+      this.isDestroyed = false;
+      this.isFleeing = false;
+
+      // Sprite animado em vez de círculo placeholder
+      this.sprite = scene.add.sprite(x, y, type.spriteKey, 0);
+      this.sprite.setScale(type.scale || 1);
+      this.sprite.setDepth(1);
+
+      // Inicia animação idle
+      this.playAnim('idle');
+    }
+
+    get x() { return this.sprite.x; }
+    get y() { return this.sprite.y; }
+
+    /**
+     * Toca animação idle/walk do tipo. Usamos uma única linha do spritesheet
+     * (frente) e viramos com flipX — os spritesheets não têm 4 direções limpas,
+     * então isso garante coerência visual.
+     */
+    playAnim(state) {
+      const key = `${this.type.id}_${state}`;
+      if (this.scene.anims.exists(key)) {
+        this.sprite.play(key, true);
+      }
+    }
+
+    /**
+     * Verifica se a posição (nx, ny) colide com algum obstáculo sólido.
+     * Colisão círculo-círculo: distância < raio do obstáculo + raio do NPC.
+     */
+    blocked(nx, ny) {
+      const obs = this.scene.obstacles;
+      const npcR = 6;
+      for (let i = 0; i < obs.length; i++) {
+        const o = obs[i];
+        const ddx = nx - o.x;
+        const ddy = ny - o.y;
+        const rr = o.r + npcR;
+        if (ddx * ddx + ddy * ddy < rr * rr) return true;
+      }
+      return false;
+    }
+
+    update(ufo, delta) {
+      if (this.isAbducted || this.isDestroyed) return;
+
+      const dist = Phaser.Math.Distance.Between(this.x, this.y, ufo.x, ufo.y);
+
+      // Distância e velocidade de fuga podem ser sobrescritas por tipo
+      // (ex.: o dino foge de longe e muito rápido).
+      const fleeDist = this.type.fleeDistance || CONFIG.NPC_FLEE_DISTANCE;
+      const fleeSpeed = this.type.fleeSpeed || CONFIG.NPC_FLEE_SPEED;
+
+      if (dist < fleeDist && dist > 0) {
+        // Vetor de fuga (do UFO pra longe)
+        const angle = Phaser.Math.Angle.Between(ufo.x, ufo.y, this.x, this.y);
+        const speed = fleeSpeed * (delta / 1000);
+        const dx = Math.cos(angle) * speed;
+        const dy = Math.sin(angle) * speed;
+
+        // Move com colisão: tenta o movimento completo; se barrar, desliza
+        // no eixo que estiver livre (em vez de travar contra o obstáculo).
+        const nx = this.x + dx;
+        const ny = this.y + dy;
+        if (!this.blocked(nx, ny)) {
+          this.sprite.x = nx;
+          this.sprite.y = ny;
+        } else if (!this.blocked(nx, this.y)) {
+          this.sprite.x = nx;
+        } else if (!this.blocked(this.x, ny)) {
+          this.sprite.y = ny;
+        }
+
+        // Vira o sprite na horizontal conforme a direção da fuga
+        if (Math.abs(dx) > 0.05) this.sprite.setFlipX(dx < 0);
+
+        if (!this.isFleeing) {
+          this.isFleeing = true;
+          this.playAnim('walk');
+        }
+      } else if (this.isFleeing) {
+        // Parou de fugir — volta pro idle
+        this.isFleeing = false;
+        this.playAnim('idle');
+      }
+    }
+
+    abduct(ufo, onComplete) {
+      if (this.isAbducted) return;
+      this.isAbducted = true;
+
+      // Animação de sucção
+      this.scene.tweens.add({
+        targets: this.sprite,
+        x: ufo.x,
+        y: ufo.y,
+        scale: 0,
+        alpha: 0,
+        duration: 400,
+        ease: 'Cubic.easeIn',
+        onComplete: () => {
+          this.destroy();
+          if (onComplete) onComplete(this);
+        }
+      });
+    }
+
+    destroy() {
+      if (this.isDestroyed) return;
+      this.isDestroyed = true;
+      if (this.sprite) this.sprite.destroy();
+    }
+  }
+
+  // ═══════════════════════════════════════════════════════════════════
+  // UFO
+  // ═══════════════════════════════════════════════════════════════════
+  class Ufo {
+    constructor(scene, x, y) {
+      this.scene = scene;
+      this.targetX = x;
+      this.targetY = y;
+
+      // Container agrupa todas as partes visuais
+      this.container = scene.add.container(x, y);
+      this.container.setDepth(10);
+
+      const body = scene.add.circle(0, 0, CONFIG.UFO_RADIUS, 0x888888);
+      const ring = scene.add.circle(0, 0, CONFIG.UFO_RADIUS, 0x000000, 0);
+      ring.setStrokeStyle(2, 0x444444);
+      const dome = scene.add.circle(0, 0, 12, 0x66ccff, 0.9);
+      const domeHighlight = scene.add.circle(-4, -4, 4, 0xffffff, 0.6);
+
+      // Luzes ao redor (6 luzes equidistantes)
+      this.lights = [];
+      for (let i = 0; i < 6; i++) {
+        const angle = (i / 6) * Math.PI * 2;
+        const lx = Math.cos(angle) * (CONFIG.UFO_RADIUS - 5);
+        const ly = Math.sin(angle) * (CONFIG.UFO_RADIUS - 5);
+        const light = scene.add.circle(lx, ly, 2.5, 0xffff00);
+        this.lights.push(light);
+      }
+
+      this.container.add([body, ring, dome, domeHighlight, ...this.lights]);
+
+      // Círculo de alcance da abdução
+      this.abductionRange = scene.add.circle(x, y, CONFIG.UFO_ABDUCTION_RANGE, 0x66ccff, 0.12);
+      this.abductionRange.setStrokeStyle(1, 0x66ccff, 0.4);
+      this.abductionRange.setDepth(9);
+    }
+
+    get x() { return this.container.x; }
+    get y() { return this.container.y; }
+
+    setTarget(x, y) {
+      this.targetX = x;
+      this.targetY = y;
+    }
+
+    update(delta) {
+      // Movimento suave (lerp)
+      this.container.x = Phaser.Math.Linear(this.container.x, this.targetX, CONFIG.UFO_FOLLOW_SPEED);
+      this.container.y = Phaser.Math.Linear(this.container.y, this.targetY, CONFIG.UFO_FOLLOW_SPEED);
+
+      // Sincroniza posição do círculo de alcance
+      this.abductionRange.x = this.container.x;
+      this.abductionRange.y = this.container.y;
+
+      // Animação das luzes piscando em sequência
+      const time = this.scene.time.now;
+      this.lights.forEach((light, i) => {
+        light.alpha = 0.4 + Math.sin(time * 0.005 + i * 0.7) * 0.5;
+      });
+    }
+
+    isInAbductionRange(npc) {
+      const dist = Phaser.Math.Distance.Between(this.x, this.y, npc.x, npc.y);
+      return dist < CONFIG.UFO_ABDUCTION_RANGE;
+    }
+  }
+
+  // ═══════════════════════════════════════════════════════════════════
+  // CENA PRINCIPAL
+  // ═══════════════════════════════════════════════════════════════════
+  class MainScene extends Phaser.Scene {
+    constructor() {
+      super('MainScene');
+    }
+
+    /**
+     * Carrega todos os spritesheets antes do jogo iniciar.
+     * IMPORTANTE: requer servidor local (Live Server ou python -m http.server).
+     */
+    preload() {
+      // Personagem humano
+      this.load.spritesheet('char_idle', 'assets/Character/Idle.png', { frameWidth: 32, frameHeight: 32 });
+      this.load.spritesheet('char_walk', 'assets/Character/Walk.png', { frameWidth: 32, frameHeight: 32 });
+
+      // Personagens extras (sheets 128×256 = 4 cols × 8 rows de 32×32)
+      this.load.spritesheet('woman_blue', 'assets/Character/Blue Haired Woman/blue_haired_woman.png', { frameWidth: 32, frameHeight: 32 });
+      this.load.spritesheet('man_blonde', 'assets/Character/Blonde Man/blonde_man.png', { frameWidth: 32, frameHeight: 32 });
+
+      // Dino (ScissorMarks): tira de 24 frames de 24×24. 0-3 idle, 4-9 corrida.
+      this.load.spritesheet('dino', 'assets/Character/DinoSprites - vita.png', { frameWidth: 24, frameHeight: 24 });
+
+      // Animais de fazenda
+      this.load.spritesheet('baby_chicken', 'assets/Farm Animals/Baby Chicken Yellow.png', { frameWidth: 16, frameHeight: 16 });
+      this.load.spritesheet('chicken_green', 'assets/Farm Animals/Chicken Blonde  Green.png', { frameWidth: 16, frameHeight: 16 });
+      this.load.spritesheet('chicken_red', 'assets/Farm Animals/Chicken Red.png', { frameWidth: 16, frameHeight: 16 });
+      this.load.spritesheet('cow_female', 'assets/Farm Animals/Female Cow Brown.png', { frameWidth: 32, frameHeight: 32 });
+      this.load.spritesheet('cow_male', 'assets/Farm Animals/Male Cow Brown.png', { frameWidth: 32, frameHeight: 32 });
+
+      // Objetos decorativos
+      this.load.spritesheet('crops', 'assets/Objects/Spring Crops.png', { frameWidth: 16, frameHeight: 16 });
+
+      // Tileset de floresta: coletânea de objetos de tamanhos variados (não é grid).
+      // Carregado como imagem; cada objeto vira frame nomeado no create().
+      this.load.image('woods', 'assets/Tileset/free_pixel_16_woods.png');
+
+      // Terreno
+      this.load.spritesheet('road', 'assets/Objects/Road copiar.png', { frameWidth: 16, frameHeight: 16 });
+
+      // Tileset mestre Sunnyside (1280×1280 = 80×80 tiles de 16px).
+      // Usado como spritesheet pros tiles de preenchimento (grama/terra/detalhes)
+      // e como fonte de frames nomeados (arbustos, pedras) registrados no create().
+      this.load.spritesheet('ss', 'assets/sunnyside_tileset.png', { frameWidth: 16, frameHeight: 16 });
+
+      // Construções: House.png não é grid uniforme (2 casas montadas + peças),
+      // carregado como imagem e recortado em frames nomeados no create().
+      this.load.image('house_sheet', 'assets/Objects/House.png');
+      this.load.spritesheet('fence', "assets/Objects/Fence's copiar.png", { frameWidth: 16, frameHeight: 16 });
+    }
+
+    create() {
+      // Fundo escuro (espaço/noite) — visível nas bordas durante transições de chunk
+      this.cameras.main.setBackgroundColor('#1a1a2e');
+
+      // Registra todas as animações de NPCs (precisa rodar antes de criar chunks)
+      this.createAnimations();
+
+      // Recorta as duas casas completas do spritesheet House.png em frames nomeados
+      this.registerHouseFrames();
+
+      // Recorta árvores e decoração do tileset de floresta
+      this.registerWoodsFrames();
+
+      // Recorta objetos (arbustos, pedras, cerejas) do tileset Sunnyside
+      this.registerSunnysideFrames();
+
+      // Lista global de NPCs (chunks adicionam/removem daqui)
+      this.npcs = [];
+
+      // Obstáculos sólidos (árvores, cercas, casas) para colisão dos NPCs.
+      // Cada item: { x, y, r }. Chunks adicionam/removem daqui.
+      this.obstacles = [];
+
+      // Cria UFO no centro do "mundo" (origem)
+      this.ufo = new Ufo(this, 0, 0);
+
+      // Sistema de chunks
+      this.chunkManager = new ChunkManager(this);
+      this.chunkManager.update(0, 0); // carrega chunks iniciais
+
+      // Câmera segue o UFO
+      this.cameras.main.startFollow(this.ufo.container, true, CONFIG.CAMERA_LERP, CONFIG.CAMERA_LERP);
+
+      // Input touch
+      this.setupInput();
+
+      // HUD (fixo na tela)
+      this.setupHud();
+
+      this.score = 0;
+    }
+
+    /**
+     * Registra uma animação idle e uma walk por tipo de NPC.
+     * Usamos apenas a primeira linha (frente) de cada spritesheet — os sheets
+     * não têm 4 direções limpas, então a fuga usa flipX em vez de trocar de linha.
+     * Convenção de chaves: '{npcId}_idle' e '{npcId}_walk'.
+     */
+    /**
+     * House.png contém duas casas montadas (bordas medidas por análise de pixels)
+     * mais peças soltas. Registramos só as duas casas completas como frames.
+     */
+    registerHouseFrames() {
+      const tex = this.textures.get('house_sheet');
+      if (!tex) return;
+      // (x, y, w, h) das caixas delimitadoras de cada casa no PNG 224×112
+      tex.add('house_a', 0, 4, 3, 72, 86);    // celeiro/garagem
+      tex.add('house_b', 0, 148, 3, 72, 95);  // chalé com chaminé
+    }
+
+    /**
+     * free_pixel_16_woods.png é uma coletânea de objetos de tamanhos diversos.
+     * Caixas medidas por análise de componentes conexos.
+     */
+    registerWoodsFrames() {
+      const tex = this.textures.get('woods');
+      if (!tex) return;
+      const f = (name, x, y, w, h) => tex.add(name, 0, x, y, w, h);
+      // Árvores e pinheiros
+      f('tree_a', 23, 24, 66, 65);
+      f('tree_b', 151, 23, 66, 66);
+      f('tree_round', 275, 10, 59, 70);
+      f('pine1', 275, 92, 28, 36);
+      f('pine2', 308, 97, 25, 31);
+      // Decoração de chão
+      f('flower_y', 81, 84, 14, 10);
+      f('flower_p', 97, 84, 14, 10);
+      f('grass_a', 121, 88, 15, 8);
+      f('grass_b', 99, 54, 11, 8);
+      f('pebble', 117, 68, 8, 7);
+      f('sprout', 96, 32, 7, 7);
+    }
+
+    /**
+     * Frames nomeados de objetos do tileset Sunnyside ('ss'), recortados por
+     * análise de componentes conexos (caixas em pixels no PNG 1280×1280).
+     * As árvores redondas do pack ficam num cacho sobreposto (não fatiável limpo),
+     * então mantemos as árvores 'woods'; daqui vêm arbustos, pedras e cerejas.
+     */
+    registerSunnysideFrames() {
+      const tex = this.textures.get('ss');
+      if (!tex) return;
+      const f = (name, x, y, w, h) => tex.add(name, 0, x, y, w, h);
+      f('ss_bush', 986, 28, 28, 25);
+      f('ss_bush_berry', 986, 68, 28, 25);
+      f('ss_bush_flower', 986, 108, 28, 25);
+      f('ss_bush_small', 1018, 82, 22, 18);
+      f('ss_rocks', 896, 22, 64, 42);
+      f('ss_cherries', 962, 64, 16, 14);
+    }
+
+    createAnimations() {
+      // Helper: idle e walk a partir das `cols` primeiras frames (linha 0)
+      const registerAnims = (id, key, cols, idleRate, walkRate) => {
+        this.anims.create({
+          key: `${id}_idle`,
+          frames: this.anims.generateFrameNumbers(key, { start: 0, end: cols - 1 }),
+          frameRate: idleRate,
+          repeat: -1
+        });
+        this.anims.create({
+          key: `${id}_walk`,
+          frames: this.anims.generateFrameNumbers(key, { start: 0, end: cols - 1 }),
+          frameRate: walkRate,
+          repeat: -1
+        });
+      };
+
+      // Humano: spritesheets separados (idle 4 frames, walk 6 frames na linha 0)
+      this.anims.create({
+        key: 'human_idle',
+        frames: this.anims.generateFrameNumbers('char_idle', { start: 0, end: 3 }),
+        frameRate: 4,
+        repeat: -1
+      });
+      this.anims.create({
+        key: 'human_walk',
+        frames: this.anims.generateFrameNumbers('char_walk', { start: 0, end: 5 }),
+        frameRate: 8,
+        repeat: -1
+      });
+
+      // Personagens extras: linha 0 (frente) pra idle e walk, igual ao 'human'
+      registerAnims('woman_blue', 'woman_blue', 4, 4, 8);
+      registerAnims('man_blonde', 'man_blonde', 4, 4, 8);
+
+      registerAnims('cow_female', 'cow_female', 4, 2, 6);
+      registerAnims('cow_male', 'cow_male', 4, 2, 6);
+      registerAnims('chicken_red', 'chicken_red', 4, 3, 8);
+      registerAnims('chicken_green', 'chicken_green', 4, 3, 8);
+      registerAnims('baby_chicken', 'baby_chicken', 4, 3, 8);
+
+      // Dino: idle (frames 0-3) e corrida (frames 4-9, bem rápida)
+      this.anims.create({
+        key: 'dino_idle',
+        frames: this.anims.generateFrameNumbers('dino', { start: 0, end: 3 }),
+        frameRate: 6,
+        repeat: -1
+      });
+      this.anims.create({
+        key: 'dino_walk',
+        frames: this.anims.generateFrameNumbers('dino', { start: 4, end: 9 }),
+        frameRate: 16,
+        repeat: -1
+      });
+    }
+
+    setupInput() {
+      this.input.on('pointerdown', (pointer) => {
+        const worldPoint = this.cameras.main.getWorldPoint(pointer.x, pointer.y);
+        this.ufo.setTarget(worldPoint.x, worldPoint.y);
+      });
+
+      this.input.on('pointermove', (pointer) => {
+        if (pointer.isDown) {
+          const worldPoint = this.cameras.main.getWorldPoint(pointer.x, pointer.y);
+          this.ufo.setTarget(worldPoint.x, worldPoint.y);
+        }
+      });
+    }
+
+    setupHud() {
+      const hudStyle = {
+        font: 'bold 14px monospace',
+        color: '#ffffff',
+        backgroundColor: '#000000aa',
+        padding: { x: 8, y: 4 }
+      };
+
+      this.scoreText = this.add.text(10, 10, 'Abduzidos: 0', hudStyle);
+      this.scoreText.setScrollFactor(0).setDepth(100);
+
+      this.debugText = this.add.text(10, CONFIG.GAME_HEIGHT - 50, '', {
+        font: '10px monospace',
+        color: '#aaffaa',
+        backgroundColor: '#000000aa',
+        padding: { x: 6, y: 3 }
+      });
+      this.debugText.setScrollFactor(0).setDepth(100);
+    }
+
+    update(time, delta) {
+      // Atualiza UFO
+      this.ufo.update(delta);
+
+      // Atualiza chunks baseado na posição do UFO
+      this.chunkManager.update(this.ufo.x, this.ufo.y);
+
+      // Atualiza NPCs (fuga) e verifica abdução
+      // Iteração reversa permite remover sem bugar o índice
+      for (let i = this.npcs.length - 1; i >= 0; i--) {
+        const npc = this.npcs[i];
+        if (npc.isDestroyed || npc.isAbducted) continue;
+
+        npc.update(this.ufo, delta);
+
+        if (this.ufo.isInAbductionRange(npc)) {
+          npc.abduct(this.ufo, () => this.onNpcAbducted(npc));
+        }
+      }
+
+      // Debug
+      this.debugText.setText(
+        `Chunks: ${this.chunkManager.getChunkCount()} | ` +
+        `NPCs: ${this.npcs.length} | ` +
+        `Pos: ${Math.round(this.ufo.x)}, ${Math.round(this.ufo.y)}`
+      );
+    }
+
+    onNpcAbducted(npc) {
+      const pts = npc.type.points || 1;
+      this.score += pts;
+      this.scoreText.setText('Abduzidos: ' + this.score);
+      this.cameras.main.flash(80, 100, 200, 255);
+
+      // Texto flutuante de pontos
+      const floatText = this.add.text(this.ufo.x, this.ufo.y - 20, `+${pts}`, {
+        font: 'bold 14px monospace',
+        color: '#ffff00',
+        stroke: '#000000',
+        strokeThickness: 2,
+      });
+      floatText.setDepth(100);
+      this.tweens.add({
+        targets: floatText,
+        y: this.ufo.y - 50,
+        alpha: 0,
+        duration: 700,
+        ease: 'Cubic.easeOut',
+        onComplete: () => floatText.destroy(),
+      });
+    }
+  }
+
+  // ═══════════════════════════════════════════════════════════════════
+  // INICIALIZAÇÃO
+  // ═══════════════════════════════════════════════════════════════════
+  const phaserConfig = {
+    type: Phaser.AUTO,
+    width: CONFIG.GAME_WIDTH,
+    height: CONFIG.GAME_HEIGHT,
+    parent: 'game',
+    backgroundColor: '#1a1a2e',
+    scene: [MainScene],
+    scale: {
+      mode: Phaser.Scale.FIT,
+      autoCenter: Phaser.Scale.CENTER_BOTH
+    },
+    pixelArt: true
+  };
+
+  new Phaser.Game(phaserConfig);
+  </script>
+  <script>
+    // Registra o service worker (offline + instalável como PWA/APK)
+    if ('serviceWorker' in navigator) {
+      window.addEventListener('load', () => {
+        navigator.serviceWorker.register('sw.js').catch((e) => console.warn('SW falhou:', e));
+      });
+    }
+  </script>
+</body>
+</html>
